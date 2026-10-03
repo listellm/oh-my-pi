@@ -64,6 +64,7 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { type AgentSession, type AgentSessionEvent, cutsTurnOff } from "../../session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "../../session/exit-diagnostics";
+import { computeSessionContextBreakdown } from "../../session/context-usage-runtime";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
@@ -3320,6 +3321,7 @@ export class AcpAgent implements Agent {
 				shutdown: () => {},
 				getContextUsage: () => record.session.getContextUsage(),
 				getSystemPrompt: () => record.session.systemPrompt,
+				getContextBreakdown: () => computeSessionContextBreakdown(record.session, { snapcompactSavings: true }),
 				runEphemeralTurn: args => record.session.runEphemeralTurn(args),
 				compact: instructionsOrOptions => runExtensionCompact(record.session, instructionsOrOptions),
 			},
