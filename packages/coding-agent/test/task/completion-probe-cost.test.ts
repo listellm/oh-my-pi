@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model, Usage } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -38,7 +39,7 @@ function assistant(target: Model, cost: number, text: string): AssistantMessage 
 }
 
 async function flushMicrotasks(): Promise<void> {
-	for (let index = 0; index < 8; index++) await Promise.resolve();
+	for (let index = 0; index < 16; index++) await Promise.resolve();
 }
 
 describe("completion probe cost persistence", () => {
@@ -51,7 +52,26 @@ describe("completion probe cost persistence", () => {
 	}
 
 	function startProbe(session: AgentSession, signal: AbortSignal, onEstimate: CompletionProbeOptions["onEstimate"]) {
-		startCompletionProbe({ session: () => session, signal, onEstimate });
+		startCompletionProbe({
+			session: () => session,
+			progress: () => ({
+				index: 0,
+				id: "probe-cost",
+				agent: "probe-cost-agent",
+				agentSource: "bundled",
+				status: "running",
+				task: "Warm the probe",
+				recentTools: [],
+				recentOutput: [],
+				toolCount: 0,
+				requests: 0,
+				tokens: 0,
+				cost: 0,
+				durationMs: 0,
+			}),
+			signal,
+			onEstimate,
+		});
 		vi.advanceTimersByTime(2 * 60_000);
 		return flushMicrotasks();
 	}
@@ -69,8 +89,13 @@ describe("completion probe cost persistence", () => {
 			agent,
 			sessionManager,
 			modelRegistry,
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				modelRoles: { smol: `${target.provider}/${target.id}` },
+			}),
 		});
+		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([target]);
+		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("fixture-key");
 		agent.state.isStreaming = true;
 		return session;
 	}
@@ -84,6 +109,7 @@ describe("completion probe cost persistence", () => {
 	});
 
 	afterAll(() => authStorage.close());
+	afterEach(() => vi.restoreAllMocks());
 
 	it("keeps late successful probe billing in live and cold lifetime totals across branch changes", async () => {
 		using tempDir = TempDir.createSync("omp-completion-probe-cost-");
@@ -103,23 +129,13 @@ describe("completion probe cost persistence", () => {
 			sessionManager.appendMessage(assistant(target, 0.25, "Warm answer before probing"));
 			sessionManager.appendMessageToBranch(assistant(target, 0.05, "Warm answer on another branch"), warmStartId);
 			session = createSession(sessionManager);
-			const pendingProbe = Promise.withResolvers<{
-				replyText: string;
-				assistantMessage: AssistantMessage;
-			}>();
-			const probeRequest = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async options => {
-				const result = await pendingProbe.promise;
-				options.onUsage?.(result.assistantMessage);
-				return { ...result, messages: [result.assistantMessage] };
-			});
+			const pendingProbe = Promise.withResolvers<AssistantMessage>();
+			const probeRequest = vi.spyOn(agentCore, "instrumentedCompleteSimple").mockReturnValue(pendingProbe.promise);
 
 			await startProbe(session, controller.signal, ({ percent }, cost) => estimates.push({ percent, cost }));
 			expect(probeRequest).toHaveBeenCalledTimes(1);
 			const interveningLeaf = sessionManager.appendMessage(assistant(target, 0.1, "Warm answer while probing"));
-			pendingProbe.resolve({
-				replyText: "The task is about 80% complete.",
-				assistantMessage: assistant(target, 0.4, "The task is about 80% complete."),
-			});
+			pendingProbe.resolve(assistant(target, 0.4, "The task is about 80% complete."));
 			await flushMicrotasks();
 			controller.abort();
 			vi.useRealTimers();
@@ -199,7 +215,7 @@ describe("completion probe cost persistence", () => {
 		}
 	});
 
-	it("journals the provider error even when the probe turn rejects", async () => {
+	it("journals the provider error even when the probe request fails", async () => {
 		const sessionManager = SessionManager.inMemory();
 		const parentId = sessionManager.appendMessage({ role: "user", content: "Check task", timestamp: 1 });
 		const session = createSession(sessionManager);
@@ -210,10 +226,7 @@ describe("completion probe cost persistence", () => {
 			stopReason: "error",
 			errorMessage: "529 overloaded_error",
 		};
-		const probeRequest = vi.spyOn(session, "runEphemeralTurn").mockImplementation(async options => {
-			options.onUsage?.(failedMessage);
-			throw new Error(failedMessage.errorMessage);
-		});
+		const probeRequest = vi.spyOn(agentCore, "instrumentedCompleteSimple").mockResolvedValue(failedMessage);
 		vi.useFakeTimers();
 		try {
 			await startProbe(session, controller.signal, () => {
