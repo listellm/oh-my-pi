@@ -1,20 +1,20 @@
 /**
- * Periodic completion self-estimates for running subagents.
+ * Periodic completion estimates for running subagents.
  *
- * On the {@link PROBE_DELAYS_MS} backoff schedule the subagent is asked, through
- * the same ephemeral side turn `/btw` uses ({@link AgentSession.runEphemeralTurn}),
- * to estimate how complete its task is. The side turn reuses the live session's
- * system prompt, tools and history, so it reads the main conversation's prompt
- * cache and never touches the transcript. The reply is one JSON line
+ * On the {@link PROBE_DELAYS_MS} backoff schedule the `smol` role's model is asked
+ * how complete a subagent's task is, from bounded notes on its assignment and recent
+ * activity. It never sees the subagent's conversation, so an estimate costs the same
+ * however long the run gets. The reply is one JSON line
  * `{"pct": 40, "stage": "…", "watch": "…"}` (see {@link parseCompletionEstimate}):
  * the percentage feeds `AgentProgress.completionPercent`, the stage
  * `AgentProgress.stage` (the running row's label) and the watch hint
  * `AgentProgress.watch` (what the job widget author should chart).
  *
- * Each probe also receives the run's previous estimate and the tool calls the
- * agent is still streaming: a long `write` is invisible in history until it
- * finishes, so without it the estimate stalls near 0% for minutes.
+ * The notes carry the run's previous estimate and the tool calls the agent is still
+ * streaming: a long `write` shows no other activity until it finishes, so without it
+ * the estimate stalls near 0% for minutes.
  */
+import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import {
 	formatDuration,
@@ -22,20 +22,30 @@ import {
 	isRecord,
 	jsonContainerEnd,
 	logger,
-	prompt,
 	sanitizeText,
+	truncate,
 } from "@oh-my-pi/pi-utils";
+import { extractTextContent } from "../commit/utils";
 import type { Settings } from "../config/settings";
+import { redactWidgetSample } from "../job-widgets/author";
 import completionProbePrompt from "../prompts/system/subagent-completion-probe.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
-import { completionRecord } from "../session/model-usage-journal";
+import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
+import { journalCompletion } from "../session/model-usage-journal";
+import { completeSideRequest } from "../session/side-request";
+import { truncateTinyMessage } from "../tiny/message-preproc";
 import { cfgTaskCompletionProbe } from "./settings";
+import type { AgentProgress } from "./task-details";
 
 /**
  * Wait before each successive probe: early estimates come quickly, long runs back
  * off to one side request an hour. The last entry repeats.
  */
 const PROBE_DELAYS_MS = [2, 5, 10, 30, 60].map(minutes => minutes * 60_000);
+/** Longest notes sent to the model, in characters. */
+const MAX_NOTES_CHARS = 6000;
+/** The reply is one short JSON line; the cap only stops a runaway answer. */
+const MAX_PROBE_TOKENS = 256;
 
 /**
  * Whether a subagent spawned by a session at `parentDepth` gets completion probes.
@@ -51,6 +61,8 @@ export function isCompletionProbeEnabled(settings: Settings, parentDepth: number
 export interface CompletionProbeOptions {
 	/** The run's current session; probing skips ticks while it is absent or idle. */
 	session: () => AgentSession | null;
+	/** The run's live progress, the source of the notes. */
+	progress: () => AgentProgress;
 	/** Stops the timer and cancels an in-flight probe. */
 	signal: AbortSignal;
 	/** Receives each parsed estimate with the side request's cost in USD. */
@@ -162,7 +174,7 @@ interface InflightToolCall {
 	chars: number;
 }
 
-/** Tool calls in the session's in-flight assistant message, which the ephemeral snapshot drops. */
+/** Tool calls in the session's in-flight assistant message, which progress does not list yet. */
 function inflightToolCalls(session: AgentSession): InflightToolCall[] {
 	const message = session.agent.state.streamMessage;
 	if (message?.role !== "assistant") return [];
@@ -180,6 +192,46 @@ function inflightToolCalls(session: AgentSession): InflightToolCall[] {
 }
 
 /**
+ * The user turn of a probe: the assignment and recent activity as JSON. Every field is redacted
+ * before it is cut, so a cut never leaves part of a secret the redaction would have matched.
+ */
+function buildProbeNotes(
+	session: AgentSession,
+	progress: AgentProgress,
+	previous: (CompletionEstimate & { at: number }) | undefined,
+): string {
+	const redact = (text: string): string =>
+		redactWidgetSample(text, value => session.obfuscator?.obfuscate(value) ?? value);
+	const note = (text: string | undefined, max: number): string | undefined => text && truncate(redact(text), max);
+	// Argument previews arrive already cut to one row: the severed last word may be part of a secret.
+	const args = (preview: string | undefined): string | undefined => note(preview?.replace(/\S*…$/, "…"), 200);
+	const notes = {
+		assignment: truncateTinyMessage(redact(progress.assignment ?? progress.task)),
+		previous: previous && {
+			percent: previous.percent,
+			stage: note(previous.stage, MAX_STAGE_CHARS),
+			watch: note(previous.watch, MAX_WATCH_CHARS),
+			ago: formatDuration(Date.now() - previous.at),
+		},
+		currentTool: progress.currentTool,
+		currentToolArgs: args(progress.currentToolArgs),
+		currentToolIntent: note(progress.currentToolIntent, 300),
+		intent: note(progress.lastIntent, 300),
+		inflight: inflightToolCalls(session)
+			.slice(0, 8)
+			.map(call => ({ ...call, path: note(call.path, 256) })),
+		recentTools: progress.recentTools.slice(0, 4).map(tool => ({
+			tool: tool.tool,
+			intent: note(tool.intent, 200),
+			args: args(tool.args),
+			isError: tool.isError,
+		})),
+		recentOutput: progress.recentOutput.slice(0, 8).map(line => note(line, 300)),
+	};
+	return truncate(JSON.stringify(notes), MAX_NOTES_CHARS);
+}
+
+/**
  * Probe the run's session on the {@link PROBE_DELAYS_MS} schedule until `signal`
  * aborts. Each delay counts from the end of the previous probe, so probes never
  * overlap. A tick that finds the session idle is skipped; failures are logged.
@@ -190,53 +242,56 @@ export function startCompletionProbe(options: CompletionProbeOptions): void {
 	if (signal.aborted) return;
 	let step = 0;
 	let timer: NodeJS.Timeout | undefined;
-	let previous: { percent: number; stage?: string; at: number } | undefined;
+	let previous: (CompletionEstimate & { at: number }) | undefined;
 	const probe = async (): Promise<void> => {
 		const session = options.session();
 		if (!session?.isStreaming || signal.aborted) return;
 		try {
-			const usageOwner = {
-				sessionId: session.sessionManager.getSessionId(),
-				parentId: session.sessionManager.getLeafId(),
-			};
-			const { replyText, assistantMessage } = await session.runEphemeralTurn({
-				promptText: prompt.render(completionProbePrompt, {
-					inflight: inflightToolCalls(session),
-					previous: previous && {
-						percent: previous.percent,
-						stage: previous.stage,
-						ago: formatDuration(Date.now() - previous.at),
-					},
-				}),
-				signal,
-				onUsage: message => {
-					if (!message.usage) return;
-					session.sessionManager.appendModelUsage(
-						{
-							purpose: "task-completion-probe",
-							api: message.api,
-							provider: message.provider,
-							model: message.model,
-							usage: message.usage,
-							stopReason: message.stopReason,
-							errorMessage: message.errorMessage,
-							duration: message.duration,
-							ttft: message.ttft,
-							// The prompt is a rendered template, so only the reply is kept.
-							completion: completionRecord(undefined, message),
+			const { settings, modelRegistry, sessionId } = session;
+			const notes = buildProbeNotes(session, options.progress(), previous);
+			const journal = journalCompletion(session.sessionManager, { purpose: "task-completion-probe", role: "smol" });
+			let cost = 0;
+			const response = await withCredentialRedaction(isSecretsScannerEnabled(cfgSecretsEnabled.get(settings)), () =>
+				completeSideRequest(
+					{
+						settings,
+						modelRegistry,
+						sessionId: () => sessionId,
+						telemetry: () => session.agent.telemetry,
+						costGate: () => session.costGate,
+						getSessionProvider: () => session.model?.provider,
+						prepareStreamOptions: (streamOptions, provider) =>
+							session.prepareSimpleStreamOptions(streamOptions, provider),
+						// Only the reply is journaled: the notes are never stored.
+						onUsage: message => {
+							cost += message.usage.cost.total;
+							journal?.(message);
 						},
-						usageOwner,
-					);
-				},
-			});
+					},
+					{
+						role: "smol",
+						systemPrompt: completionProbePrompt,
+						prompt: notes,
+						maxTokens: MAX_PROBE_TOKENS,
+						routingSessionId: `${sessionId}-completion-probe`,
+						oneshotKind: "task_completion_probe",
+						// Notes meant for an on-device model never move on to an online one.
+						localBoundary: true,
+					},
+					signal,
+				),
+			);
+			if (!response) return;
+			const rawReply = extractTextContent(response);
+			const replyText = session.obfuscator?.deobfuscate(rawReply) ?? rawReply;
 			const estimate = parseCompletionEstimate(replyText);
 			if (signal.aborted) return;
 			if (estimate === undefined) {
 				logger.debug("Subagent completion probe reply had no percentage", { reply: replyText.slice(0, 200) });
 				return;
 			}
-			previous = { percent: estimate.percent, stage: estimate.stage, at: Date.now() };
-			options.onEstimate(estimate, assistantMessage.usage?.cost?.total ?? 0);
+			previous = { ...estimate, at: Date.now() };
+			options.onEstimate(estimate, cost);
 		} catch (error) {
 			if (!signal.aborted) {
 				logger.debug("Subagent completion probe failed", {
